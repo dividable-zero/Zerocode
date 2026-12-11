@@ -1,7 +1,3 @@
 discord.py
-PyNaCl
-discord-ext-voice-recv
-gradio_client
-aiohttp
-python-dotenv
-yt-dlp
+gspread
+google-auth
