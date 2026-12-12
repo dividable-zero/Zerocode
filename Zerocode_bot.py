@@ -468,4 +468,51 @@ async def run_bot_with_backoff():
             while True:
                 await asyncio.sleep(3600)
 
-         discord.HTTPException
+        except discord.PrivilegedIntentsRequired:
+            logger.critical(
+                "[FAILSAFE] Privileged Intents missing in Discord Developer Portal (enable Server Members Intent). "
+                "Halting retries."
+            )
+            while True:
+                await asyncio.sleep(3600)
+
+        except discord.HTTPException as e:
+            retry_after_header = None
+            if getattr(e, "response", None) is not None:
+                retry_after_header = e.response.headers.get("Retry-After")
+
+            is_cloudflare_1015 = "1015" in str(e.text) or "rate limited" in str(e.text).lower()
+            if e.status == 429 or is_cloudflare_1015:
+                wait_seconds = backoff
+                if retry_after_header:
+                    try:
+                        wait_seconds = max(wait_seconds, int(float(retry_after_header)) + 10)
+                    except ValueError:
+                        pass
+
+                logger.error(
+                    f"[FAILSAFE] Rate limited by Discord/Cloudflare (HTTP {e.status}, "
+                    f"cloudflare_1015={is_cloudflare_1015}, Retry-After={retry_after_header})."
+                )
+                await sleep_with_countdown(wait_seconds, f"HTTP {e.status} rate-limit cooldown")
+                backoff = min(backoff * 2, max_backoff)
+            else:
+                logger.exception(f"[FAILSAFE] Discord HTTPException (status={e.status})")
+                await sleep_with_countdown(backoff, f"HTTP {e.status} error cooldown")
+                backoff = min(backoff * 2, max_backoff)
+
+        except Exception:
+            logger.exception("[FAILSAFE] Unexpected gateway/network exception")
+            await sleep_with_countdown(backoff, "Gateway/network exception cooldown")
+            backoff = min(backoff * 2, max_backoff)
+
+        finally:
+            if not bot.is_closed():
+                await bot.close()
+
+
+if not DISCORD_TOKEN:
+    logger.error("[BOOT] Cannot start bot: DISCORD_TOKEN is empty")
+    sys.exit(1)
+
+asyncio.run(run_bot_with_backoff())
