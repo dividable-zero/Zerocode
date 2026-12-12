@@ -1,34 +1,39 @@
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import asyncio
+import json
 import os
+import threading
+from datetime import date
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# 1. Create a tiny web server so Render stays happy
+import discord
+import gspread
+from discord import app_commands
+from discord.ext import commands, tasks
+from google.oauth2.service_account import Credentials
+
+
+# 1. Keep-alive web server for Render (supports both GET and HEAD)
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"ZeroCode bot is alive!")
-    
-    # Suppress console log spam from ping requests
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
     def log_message(self, format, *args):
         return
+
 
 def run_web_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
     server.serve_forever()
 
-# 2. Start the web server in a background thread when the script boots
-threading.Thread(target=run_web_server, daemon=True).start()
 
-import json
-import os
-from datetime import date
-import discord
-from discord import app_commands
-from discord.ext import commands, tasks
-import gspread
-from google.oauth2.service_account import Credentials
+threading.Thread(target=run_web_server, daemon=True).start()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "YOUR_GOOGLE_SHEET_ID")
@@ -86,59 +91,67 @@ class SimpleBirthdayBot(commands.Bot):
         if not channel:
             return
 
-        today = date.today()
-        rows = sheet.get_all_records()
+        try:
+            today = date.today()
+            rows = await asyncio.to_thread(sheet.get_all_records)
 
-        for row_num, r in enumerate(rows, start=2):
-            user_id = str(r["User_ID"])
-            name = str(r["Name"])
-            day = int(r["Day"])
-            month = int(r["Month"])
-            year_val = str(r["Year"]).strip()
+            for row_num, r in enumerate(rows, start=2):
+                if not r.get("User_ID") or not r.get("Day") or not r.get("Month"):
+                    continue
 
-            is_bday_today = str(r["Is_Birthday_Today"]).upper() == "TRUE"
-            wished_this_year = str(r["Wished_This_Year"]).upper() == "TRUE"
-            reminded_yesterday = str(r["Reminded_Yesterday"]).upper() == "TRUE"
+                user_id = str(r["User_ID"])
+                name = str(r["Name"])
+                day = int(r["Day"])
+                month = int(r["Month"])
+                year_val = str(r.get("Year", "")).strip()
 
-            rem = days_until_birthday(day, month, today)
+                is_bday_today = str(r.get("Is_Birthday_Today", "")).upper() == "TRUE"
+                wished_this_year = str(r.get("Wished_This_Year", "")).upper() == "TRUE"
+                reminded_yesterday = str(r.get("Reminded_Yesterday", "")).upper() == "TRUE"
 
-            # Reset flags once birthday is more than 2 days away
-            if rem > 2 and (is_bday_today or wished_this_year or reminded_yesterday):
-                sheet.update(
-                    values=[["FALSE", "FALSE", "FALSE"]],
-                    range_name=f"F{row_num}:H{row_num}",
-                )
-                continue
+                rem = days_until_birthday(day, month, today)
 
-            # 1. One day before reminder
-            if rem == 1 and not reminded_yesterday:
-                await channel.send(
-                    f"⏰ Tomorrow is **{name}'s** (<@{user_id}>) birthday!"
-                )
-                sheet.update_cell(row_num, 8, "TRUE")
+                # Reset flags once birthday is more than 2 days away
+                if rem > 2 and (is_bday_today or wished_this_year or reminded_yesterday):
+                    await asyncio.to_thread(
+                        sheet.update,
+                        values=[["FALSE", "FALSE", "FALSE"]],
+                        range_name=f"F{row_num}:H{row_num}",
+                    )
+                    continue
 
-            # 2. On the birthday date
-            elif rem == 0 and not wished_this_year:
-                sheet.update_cell(row_num, 6, "TRUE")
-                flag_now = str(sheet.cell(row_num, 6).value).upper() == "TRUE"
-
-                if flag_now:
-                    age_line = ""
-                    if year_val.isdigit():
-                        b_date = date(int(year_val), month, day)
-                        years_old = today.year - b_date.year
-                        days_old = (today - b_date).days
-                        age_line = f"\nThis person is **{days_old} days old**! Or **{years_old} years**!"
-
+                # 1. One day before reminder
+                if rem == 1 and not reminded_yesterday:
                     await channel.send(
-                        f"@everyone today is **{name}'s** (<@{user_id}>) birthday! 🎉{age_line}"
+                        f"â° Tomorrow is **{name}'s** (<@{user_id}>) birthday!"
                     )
+                    await asyncio.to_thread(sheet.update_cell, row_num, 8, "TRUE")
 
-                    # Set Is_Birthday_Today back to FALSE after wishing once
-                    sheet.update(
-                        values=[["FALSE", "TRUE"]],
-                        range_name=f"F{row_num}:G{row_num}",
-                    )
+                # 2. On the birthday date
+                elif rem == 0 and not wished_this_year:
+                    await asyncio.to_thread(sheet.update_cell, row_num, 6, "TRUE")
+                    cell_obj = await asyncio.to_thread(sheet.cell, row_num, 6)
+                    flag_now = str(cell_obj.value).upper() == "TRUE"
+
+                    if flag_now:
+                        age_line = ""
+                        if year_val.isdigit():
+                            b_date = date(int(year_val), month, day)
+                            years_old = today.year - b_date.year
+                            days_old = (today - b_date).days
+                            age_line = f"\nThis person is **{days_old} days old**! Or **{years_old} years**!"
+
+                        await channel.send(
+                            f"@everyone today is **{name}'s** (<@{user_id}>) birthday! ðŸŽ‰{age_line}"
+                        )
+
+                        await asyncio.to_thread(
+                            sheet.update,
+                            values=[["FALSE", "TRUE"]],
+                            range_name=f"F{row_num}:G{row_num}",
+                        )
+        except Exception as e:
+            print(f"âš ï¸ check_birthdays error: {e}")
 
 
 bot = SimpleBirthdayBot()
@@ -164,35 +177,44 @@ async def set_birthday(
         date(check_year, month, day)
     except ValueError:
         await interaction.response.send_message(
-            "❌ Invalid date. Please check the day and month.", ephemeral=True
+            "âŒ Invalid date. Please check the day and month.", ephemeral=True
         )
         return
 
     await interaction.response.defer(ephemeral=True)
 
-    user_id = str(interaction.user.id)
-    name = interaction.user.display_name
-    year_str = str(year) if year else ""
+    try:
+        user_id = str(interaction.user.id)
+        name = interaction.user.display_name
+        year_str = str(year) if year else ""
+        entry = [[user_id, name, day, month, year_str, "FALSE", "FALSE", "FALSE"]]
 
-    # All reminder/wish flags start as FALSE whenever a birthday is set or changed
-    entry = [[user_id, name, day, month, year_str, "FALSE", "FALSE", "FALSE"]]
+        existing = await asyncio.to_thread(sheet.find, user_id, in_column=1)
+        if existing:
+            await asyncio.to_thread(
+                sheet.update,
+                values=entry,
+                range_name=f"A{existing.row}:H{existing.row}",
+            )
+            action_text = "updated"
+        else:
+            await asyncio.to_thread(sheet.append_row, entry[0])
+            action_text = "saved"
 
-    existing = sheet.find(user_id, in_column=1)
-    if existing:
-        sheet.update(values=entry, range_name=f"A{existing.row}:H{existing.row}")
-        action_text = "updated"
-    else:
-        sheet.append_row(entry[0])
-        action_text = "saved"
+        year_note = f", {year}" if year else " (no birth year)"
+        await interaction.followup.send(
+            f"âœ… Your birthday has been {action_text}: **{day}/{month}{year_note}** (reminders reset).",
+            ephemeral=True,
+        )
 
-    year_note = f", {year}" if year else " (no birth year)"
-    await interaction.followup.send(
-        f"✅ Your birthday has been {action_text}: **{day}/{month}{year_note}** (reminders reset).",
-        ephemeral=True,
-    )
+        # Immediately check if their new/updated birthday is today
+        await bot.check_birthdays()
 
-    # Immediately check if their new/updated birthday is today
-    await bot.check_birthdays()
+    except Exception as e:
+        print(f"âš ï¸ set_birthday error: {e}")
+        await interaction.followup.send(
+            f"âŒ Failed to save birthday: `{e}`", ephemeral=True
+        )
 
 
 @bot.tree.command(
@@ -201,32 +223,42 @@ async def set_birthday(
 )
 async def upcoming_birthdays(interaction: discord.Interaction):
     await interaction.response.defer()
-    rows = sheet.get_all_records()
+    try:
+        rows = await asyncio.to_thread(sheet.get_all_records)
 
-    if not rows:
-        await interaction.followup.send("No birthdays saved yet.")
-        return
+        if not rows:
+            await interaction.followup.send("No birthdays saved yet.")
+            return
 
-    today = date.today()
-    items = []
-    for r in rows:
-        rem = days_until_birthday(int(r["Day"]), int(r["Month"]), today)
-        items.append((rem, str(r["Name"]), int(r["Day"]), int(r["Month"])))
+        today = date.today()
+        items = []
+        for r in rows:
+            if not r.get("Day") or not r.get("Month"):
+                continue
+            rem = days_until_birthday(int(r["Day"]), int(r["Month"]), today)
+            items.append((rem, str(r["Name"]), int(r["Day"]), int(r["Month"])))
 
-    items.sort(key=lambda x: x[0])
+        if not items:
+            await interaction.followup.send("No valid birthdays found.")
+            return
 
-    lines = []
-    for rem, name, day, month in items[:15]:
-        if rem == 0:
-            when = "**Today!**"
-        elif rem == 1:
-            when = "**1 day remaining** (Tomorrow)"
-        else:
-            when = f"**{rem} days remaining**"
-        lines.append(f"• **{name}** ({day}/{month}) — {when}")
+        items.sort(key=lambda x: x[0])
 
-    await interaction.followup.send("🎂 **Upcoming Birthdays**\n" + "\n".join(lines))
+        lines = []
+        for rem, name, day, month in items[:15]:
+            if rem == 0:
+                when = "**Today!**"
+            elif rem == 1:
+                when = "**1 day remaining** (Tomorrow)"
+            else:
+                when = f"**{rem} days remaining**"
+            lines.append(f"â€¢ **{name}** ({day}/{month}) â€” {when}")
+
+        await interaction.followup.send("ðŸŽ‚ **Upcoming Birthdays**\n" + "\n".join(lines))
+
+    except Exception as e:
+        print(f"âš ï¸ upcoming_birthdays error: {e}")
+        await interaction.followup.send(f"âŒ Failed to fetch birthdays: `{e}`")
 
 
 bot.run(DISCORD_TOKEN)
-                
