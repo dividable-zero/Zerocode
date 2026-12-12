@@ -14,7 +14,7 @@ from discord.ext import commands, tasks
 import gspread
 from google.oauth2.service_account import Credentials
 
-# Ensure UTF-8 output so emojis/special characters don't cause UnicodeEncodeError on Render
+# Ensure UTF-8 output so emojis/special characters don't cause encoding errors on Render
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 if hasattr(sys.stderr, "reconfigure"):
@@ -34,6 +34,7 @@ logging.basicConfig(
     handlers=[FlushStreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("zerocode")
+
 
 # 1. Tiny web server so Render Web Service stays happy
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -58,26 +59,20 @@ def run_web_server():
 
 threading.Thread(target=run_web_server, daemon=True).start()
 
-# 2. Environment & Config validation
+
+# 2. Environment & Config validation (CHANNEL_ID no longer required)
 logger.info("[BOOT] Reading environment variables...")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
-CHANNEL_ID_RAW = os.getenv("CHANNEL_ID", "123456789012345678")
 
 if not DISCORD_TOKEN:
     logger.critical("[BOOT] Missing DISCORD_TOKEN environment variable!")
 if not GOOGLE_SHEET_ID:
     logger.critical("[BOOT] Missing GOOGLE_SHEET_ID environment variable!")
 
-try:
-    CHANNEL_ID = int(CHANNEL_ID_RAW)
-except ValueError:
-    logger.error(f"[BOOT] Invalid CHANNEL_ID '{CHANNEL_ID_RAW}', falling back to 0")
-    CHANNEL_ID = 0
-
 logger.info(
     f"[BOOT] Config loaded | SHEET_ID_SET={bool(GOOGLE_SHEET_ID)} | "
-    f"CHANNEL_ID={CHANNEL_ID} | HAS_JSON_CREDS={bool(os.getenv('GOOGLE_CREDENTIALS_JSON'))}"
+    f"HAS_JSON_CREDS={bool(os.getenv('GOOGLE_CREDENTIALS_JSON'))}"
 )
 
 SCOPES = [
@@ -125,6 +120,25 @@ def days_until_birthday(day: int, month: int, today: date) -> int:
     return (target - today).days
 
 
+def pick_announcement_channel(guild: discord.Guild):
+    """Pick a text channel in the given guild where the bot can send messages."""
+    me = guild.me
+    if not me:
+        return None
+
+    if guild.system_channel:
+        perms = guild.system_channel.permissions_for(me)
+        if perms.view_channel and perms.send_messages:
+            return guild.system_channel
+
+    for ch in guild.text_channels:
+        perms = ch.permissions_for(me)
+        if perms.view_channel and perms.send_messages:
+            return ch
+
+    return None
+
+
 class SimpleBirthdayBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -132,7 +146,7 @@ class SimpleBirthdayBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        logger.info("[DISCORD] Running setup_hook: syncing slash commands...")
+        logger.info("[DISCORD] Running setup_hook: syncing slash commands globally...")
         try:
             synced = await self.tree.sync()
             logger.info(f"[DISCORD] Synced {len(synced)} slash command(s): {[c.name for c in synced]}")
@@ -143,7 +157,11 @@ class SimpleBirthdayBot(commands.Bot):
         self.check_birthdays.start()
 
     async def on_ready(self):
-        logger.info(f"[DISCORD] Logged in as {self.user} (ID: {self.user.id}) in {len(self.guilds)} guild(s)")
+        guild_names = [f"{g.name} ({g.id})" for g in self.guilds]
+        logger.info(f"[DISCORD] Logged in as {self.user} (ID: {self.user.id}) in {len(self.guilds)} guild(s): {guild_names}")
+
+    async def on_guild_join(self, guild: discord.Guild):
+        logger.info(f"[DISCORD] Joined new guild: {guild.name} ({guild.id})")
 
     async def on_resumed(self):
         logger.info("[DISCORD] Gateway session resumed")
@@ -151,25 +169,34 @@ class SimpleBirthdayBot(commands.Bot):
     async def on_disconnect(self):
         logger.warning("[DISCORD] Disconnected from Discord gateway")
 
-    @tasks.loop(minutes=30)
-    async def check_birthdays(self):
+    async def run_birthday_check_for_guild(self, target_guild_id: int | None = None):
         start_ts = time.perf_counter()
         run_id = uuid.uuid4().hex[:6]
-        logger.info(f"[TASK:{run_id}] Starting birthday check...")
+        scope_label = f"guild={target_guild_id}" if target_guild_id else "all_guilds"
+        logger.info(f"[TASK:{run_id}] Starting birthday check ({scope_label})...")
 
         await self.wait_until_ready()
-        channel = self.get_channel(CHANNEL_ID)
-        if not channel:
-            logger.error(f"[TASK:{run_id}] Target channel {CHANNEL_ID} not found or not accessible")
-            return
 
         try:
             today = date.today()
             rows = sheet.get_all_records()
-            logger.info(f"[TASK:{run_id}] Fetched {len(rows)} row(s) from sheet for date {today}")
+            logger.info(f"[TASK:{run_id}] Fetched {len(rows)} total row(s) from sheet for date {today}")
 
             for row_num, r in enumerate(rows, start=2):
                 try:
+                    row_guild_id = str(r.get("Guild_ID", "")).strip()
+                    if not row_guild_id:
+                        logger.warning(f"[TASK:{run_id}] Row {row_num} missing Guild_ID; skipping")
+                        continue
+
+                    if target_guild_id is not None and row_guild_id != str(target_guild_id):
+                        continue
+
+                    guild = self.get_guild(int(row_guild_id))
+                    if not guild:
+                        logger.warning(f"[TASK:{run_id}] Row {row_num}: bot is not in guild_id={row_guild_id}; skipping")
+                        continue
+
                     user_id = str(r["User_ID"]).strip()
                     name = str(r["Name"]).strip()
                     day = int(r["Day"])
@@ -182,24 +209,36 @@ class SimpleBirthdayBot(commands.Bot):
 
                     rem = days_until_birthday(day, month, today)
 
+                    # Columns layout:
+                    # A: Guild_ID, B: User_ID, C: Name, D: Day, E: Month, F: Year,
+                    # G: Is_Birthday_Today, H: Wished_This_Year, I: Reminded_Yesterday
                     if rem > 2 and (is_bday_today or wished_this_year or reminded_yesterday):
-                        logger.info(f"[TASK:{run_id}] Row {row_num} ({name}): resetting flags (rem={rem}d)")
+                        logger.info(f"[TASK:{run_id}] Guild {guild.id} Row {row_num} ({name}): resetting flags (rem={rem}d)")
                         sheet.update(
                             values=[["FALSE", "FALSE", "FALSE"]],
-                            range_name=f"F{row_num}:H{row_num}",
+                            range_name=f"G{row_num}:I{row_num}",
                         )
                         continue
 
                     if rem == 1 and not reminded_yesterday:
-                        logger.info(f"[TASK:{run_id}] Row {row_num} ({name}): sending tomorrow reminder")
+                        channel = pick_announcement_channel(guild)
+                        if not channel:
+                            logger.warning(f"[TASK:{run_id}] Guild {guild.id}: no writable text channel found for reminder")
+                            continue
+                        logger.info(f"[TASK:{run_id}] Guild {guild.id} #{channel.name} Row {row_num} ({name}): sending tomorrow reminder")
                         await channel.send(f"⏰ Tomorrow is **{name}'s** (<@{user_id}>) birthday!")
-                        sheet.update_cell(row_num, 8, "TRUE")
-                        logger.info(f"[TASK:{run_id}] Row {row_num} ({name}): marked Reminded_Yesterday=TRUE")
+                        sheet.update_cell(row_num, 9, "TRUE")
+                        logger.info(f"[TASK:{run_id}] Guild {guild.id} Row {row_num} ({name}): marked Reminded_Yesterday=TRUE")
 
                     elif rem == 0 and not wished_this_year:
-                        logger.info(f"[TASK:{run_id}] Row {row_num} ({name}): birthday is TODAY, setting flag")
-                        sheet.update_cell(row_num, 6, "TRUE")
-                        flag_now = str(sheet.cell(row_num, 6).value).upper() == "TRUE"
+                        channel = pick_announcement_channel(guild)
+                        if not channel:
+                            logger.warning(f"[TASK:{run_id}] Guild {guild.id}: no writable text channel found for birthday wish")
+                            continue
+
+                        logger.info(f"[TASK:{run_id}] Guild {guild.id} Row {row_num} ({name}): birthday is TODAY, setting flag")
+                        sheet.update_cell(row_num, 7, "TRUE")
+                        flag_now = str(sheet.cell(row_num, 7).value).upper() == "TRUE"
 
                         if flag_now:
                             age_line = ""
@@ -214,9 +253,9 @@ class SimpleBirthdayBot(commands.Bot):
                             )
                             sheet.update(
                                 values=[["FALSE", "TRUE"]],
-                                range_name=f"F{row_num}:G{row_num}",
+                                range_name=f"G{row_num}:H{row_num}",
                             )
-                            logger.info(f"[TASK:{run_id}] Row {row_num} ({name}): wished & marked Wished_This_Year=TRUE")
+                            logger.info(f"[TASK:{run_id}] Guild {guild.id} #{channel.name} Row {row_num} ({name}): wished & marked Wished_This_Year=TRUE")
                 except Exception:
                     logger.exception(f"[TASK:{run_id}] Error processing row {row_num}: {r}")
 
@@ -224,6 +263,10 @@ class SimpleBirthdayBot(commands.Bot):
             logger.info(f"[TASK:{run_id}] Birthday check finished in {elapsed:.1f} ms")
         except Exception:
             logger.exception(f"[TASK:{run_id}] Birthday check failed")
+
+    @tasks.loop(minutes=30)
+    async def check_birthdays(self):
+        await self.run_birthday_check_for_guild(target_guild_id=None)
 
     @check_birthdays.before_loop
     async def before_check_birthdays(self):
@@ -250,13 +293,14 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 @bot.tree.command(
     name="set_birthday",
-    description="Set or update your birthday (birth year is optional)",
+    description="Set or update your birthday in this server (birth year is optional)",
 )
 @app_commands.describe(
     day="Day of month (1-31)",
     month="Month (1-12)",
     year="Optional birth year (leave blank if you don't want to share)",
 )
+@app_commands.guild_only()
 async def set_birthday(
     interaction: discord.Interaction,
     day: app_commands.Range[int, 1, 31],
@@ -265,12 +309,13 @@ async def set_birthday(
 ):
     req_id = uuid.uuid4().hex[:6]
     start_ts = time.perf_counter()
+    guild_id = str(interaction.guild_id)
     user_id = str(interaction.user.id)
     user_name = str(interaction.user)
 
     logger.info(
-        f"[CMD:{req_id}] Received /set_birthday | user={user_name} ({user_id}) | "
-        f"guild={interaction.guild_id} | args=(day={day}, month={month}, year={year})"
+        f"[CMD:{req_id}] Received /set_birthday | guild={guild_id} | user={user_name} ({user_id}) | "
+        f"args=(day={day}, month={month}, year={year})"
     )
 
     check_year = year if year else 2000
@@ -284,29 +329,38 @@ async def set_birthday(
         return
 
     await interaction.response.defer(ephemeral=True)
-    logger.info(f"[CMD:{req_id}] Deferred interaction; writing to Google Sheet...")
+    logger.info(f"[CMD:{req_id}] Deferred interaction; writing guild-scoped entry to Google Sheet...")
 
     year_str = str(year) if year else ""
-    entry = [[user_id, interaction.user.display_name, day, month, year_str, "FALSE", "FALSE", "FALSE"]]
+    # Columns A:I -> Guild_ID, User_ID, Name, Day, Month, Year, Is_Birthday_Today, Wished_This_Year, Reminded_Yesterday
+    entry = [guild_id, user_id, interaction.user.display_name, day, month, year_str, "FALSE", "FALSE", "FALSE"]
 
     try:
-        existing = sheet.find(user_id, in_column=1)
-        if existing:
-            sheet.update(values=entry, range_name=f"A{existing.row}:H{existing.row}")
+        all_values = sheet.get_all_values()
+        matching_row = None
+        for idx, row in enumerate(all_values[1:], start=2):
+            row_gid = row[0].strip() if len(row) > 0 else ""
+            row_uid = row[1].strip() if len(row) > 1 else ""
+            if row_gid == guild_id and row_uid == user_id:
+                matching_row = idx
+                break
+
+        if matching_row:
+            sheet.update(values=[entry], range_name=f"A{matching_row}:I{matching_row}")
             action_text = "updated"
-            logger.info(f"[CMD:{req_id}] Updated existing row {existing.row} for user_id={user_id}")
+            logger.info(f"[CMD:{req_id}] Updated existing row {matching_row} for guild_id={guild_id}, user_id={user_id}")
         else:
-            sheet.append_row(entry[0])
+            sheet.append_row(entry)
             action_text = "saved"
-            logger.info(f"[CMD:{req_id}] Appended new row for user_id={user_id}")
+            logger.info(f"[CMD:{req_id}] Appended new row for guild_id={guild_id}, user_id={user_id}")
     except Exception:
-        logger.exception(f"[CMD:{req_id}] Google Sheets write failed for user_id={user_id}")
+        logger.exception(f"[CMD:{req_id}] Google Sheets write failed for guild_id={guild_id}, user_id={user_id}")
         await interaction.followup.send("❌ Failed to save to Google Sheets.", ephemeral=True)
         return
 
     year_note = f", {year}" if year else " (no birth year)"
     await interaction.followup.send(
-        f"✅ Your birthday has been {action_text}: **{day}/{month}{year_note}** (reminders reset).",
+        f"✅ Your birthday in this server has been {action_text}: **{day}/{month}{year_note}** (reminders reset).",
         ephemeral=True,
     )
 
@@ -314,39 +368,43 @@ async def set_birthday(
     logger.info(f"[CMD:{req_id}] Completed /set_birthday ({action_text}) in {elapsed:.1f} ms")
 
     if days_until_birthday(day, month, date.today()) == 0:
-        logger.info(f"[CMD:{req_id}] Birthday is today; triggering immediate check_birthdays()")
-        await bot.check_birthdays()
+        logger.info(f"[CMD:{req_id}] Birthday is today in guild {guild_id}; triggering immediate guild check")
+        await bot.run_birthday_check_for_guild(target_guild_id=int(guild_id))
 
 
 @bot.tree.command(
     name="upcoming_birthdays",
-    description="Show upcoming birthdays and days remaining",
+    description="Show upcoming birthdays and days remaining in this server",
 )
+@app_commands.guild_only()
 async def upcoming_birthdays(interaction: discord.Interaction):
     req_id = uuid.uuid4().hex[:6]
     start_ts = time.perf_counter()
+    guild_id = str(interaction.guild_id)
+
     logger.info(
-        f"[CMD:{req_id}] Received /upcoming_birthdays | user={interaction.user} ({interaction.user.id}) | "
-        f"guild={interaction.guild_id}"
+        f"[CMD:{req_id}] Received /upcoming_birthdays | guild={guild_id} | "
+        f"user={interaction.user} ({interaction.user.id})"
     )
 
     await interaction.response.defer()
     try:
         rows = sheet.get_all_records()
-        logger.info(f"[CMD:{req_id}] Read {len(rows)} record(s) from Google Sheet")
+        guild_rows = [r for r in rows if str(r.get("Guild_ID", "")).strip() == guild_id]
+        logger.info(f"[CMD:{req_id}] Read {len(guild_rows)} record(s) for guild_id={guild_id} (total={len(rows)})")
     except Exception:
-        logger.exception(f"[CMD:{req_id}] Failed reading sheet for /upcoming_birthdays")
+        logger.exception(f"[CMD:{req_id}] Failed reading sheet for /upcoming_birthdays in guild_id={guild_id}")
         await interaction.followup.send("❌ Failed to load birthdays from Google Sheets.")
         return
 
-    if not rows:
-        await interaction.followup.send("No birthdays saved yet.")
-        logger.info(f"[CMD:{req_id}] Completed /upcoming_birthdays (empty sheet)")
+    if not guild_rows:
+        await interaction.followup.send("No birthdays saved for this server yet.")
+        logger.info(f"[CMD:{req_id}] Completed /upcoming_birthdays (no entries for guild_id={guild_id})")
         return
 
     today = date.today()
     items = []
-    for r in rows:
+    for r in guild_rows:
         rem = days_until_birthday(int(r["Day"]), int(r["Month"]), today)
         items.append((rem, str(r["Name"]), int(r["Day"]), int(r["Month"])))
 
@@ -362,9 +420,9 @@ async def upcoming_birthdays(interaction: discord.Interaction):
             when = f"**{rem} days remaining**"
         lines.append(f"• **{name}** ({day}/{month}) — {when}")
 
-    await interaction.followup.send("🎂 **Upcoming Birthdays**\n" + "\n".join(lines))
+    await interaction.followup.send("🎂 **Upcoming Birthdays (This Server)**\n" + "\n".join(lines))
     elapsed = (time.perf_counter() - start_ts) * 1000
-    logger.info(f"[CMD:{req_id}] Completed /upcoming_birthdays ({len(lines)} shown) in {elapsed:.1f} ms")
+    logger.info(f"[CMD:{req_id}] Completed /upcoming_birthdays ({len(lines)} shown) for guild_id={guild_id} in {elapsed:.1f} ms")
 
 
 if not DISCORD_TOKEN:
